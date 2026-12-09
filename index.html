@@ -69,8 +69,8 @@
 
           <div id="payGateBox" class="hidden space-y-3">
             <div class="bg-pink-50 border border-pink-200 p-3 rounded-2xl text-left">
-              <p class="text-xs font-extrabold text-slate-800">Sign Up korte age 100 TK payment korun</p>
-              <p class="text-[11px] text-slate-500 mt-1">bKash-e 100 TK pathanor por Sign Up button dekhabe. Payment ekbar-i korte hobe.</p>
+              <p class="text-xs font-extrabold text-slate-800">Age 100 TK payment korun</p>
+              <p class="text-[11px] text-slate-500 mt-1">bKash-e 100 TK pathiye TrxID dile Sign Up form khulbe. Payment ekbar-i korte hobe.</p>
             </div>
             <button type="button" onclick="showBkashPayBox()" class="w-full bg-pink-600 text-white font-bold py-2.5 rounded-xl text-sm shadow-md">Pay 100 TK</button>
             <div id="bkashPayBox" class="hidden bg-white border border-slate-200 p-3 rounded-2xl text-left space-y-2.5">
@@ -287,16 +287,24 @@
       if (snap.exists()) {
         const prev = snap.data() || {};
         await firestoreLib.setDoc(ref, { lastLoginAt: now, payment: (profile && profile.payment) || prev.payment || null }, { merge: true });
+        return { ok: true, data: Object.assign({}, prev, { payment: (profile && profile.payment) || prev.payment || null }) };
       } else {
-        await firestoreLib.setDoc(ref, {
+        const isAdminProfile = ((profile && profile.email) || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
+        const docData = {
           uid: uid,
           email: (profile && profile.email) || '',
           name: (profile && profile.name) || '',
           provider: (profile && profile.provider) || '',
           createdAt: now,
           lastLoginAt: now,
-          payment: (profile && profile.payment) || null
-        }, { merge: true });
+          payment: (profile && profile.payment) || null,
+          // Admin sorasori approved. Onno notun user payment korleo age pending thakbe, admin approve korle khulbe.
+          approved: isAdminProfile,
+          status: isAdminProfile ? 'approved' : 'pending',
+          paymentSubmittedAt: (profile && profile.payment) ? now : null
+        };
+        await firestoreLib.setDoc(ref, docData, { merge: true });
+        return { ok: true, data: docData };
       }
       return { ok: true };
     } catch (e) { return { ok: false, error: e }; }
@@ -309,6 +317,23 @@
     snap.forEach(d => out.push(d.data() || {}));
     out.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
     return out;
+  };
+  // Ekjon user-er registry doc pora (approval check-er jonno).
+  window.firebaseGetUserDoc = async function(uid) {
+    await ensureFirestore();
+    const snap = await firestoreLib.getDoc(firestoreLib.doc(db, "hisab_users", uid));
+    return snap.exists() ? (snap.data() || {}) : null;
+  };
+  // Admin approve / reject: sudhu admin Gmail diye cholbe (Firestore rules-eo atkano).
+  window.firebaseApproveUser = async function(uid, approve) {
+    await ensureFirestore();
+    const ref = firestoreLib.doc(db, "hisab_users", uid);
+    await firestoreLib.setDoc(ref, {
+      approved: !!approve,
+      status: approve ? 'approved' : 'rejected',
+      approvedAt: new Date().toISOString()
+    }, { merge: true });
+    return { ok: true };
   };
 
   // Realtime listener: onno device-e change hole ei device-e auto update hobe.
@@ -469,6 +494,8 @@
   }
   function isPaidForSignup() { return !!getPaidInfo(); }
   function applyPayGate() {
+    // Payment age, tarpor form: Sign Up tab-e payment na korle form ar Gmail button lukano thakbe.
+    // Payment confirm hole applyPayGate() abar cholbe ar form auto khule jabe.
     const paid = isPaidForSignup();
     const showGate = currentAuthMode === 'signup' && !paid;
     const gate = document.getElementById('payGateBox');
@@ -493,7 +520,7 @@
     try { localStorage.setItem(PAID_FLAG_KEY, JSON.stringify(info)); } catch (e) {}
     window.__pendingPayment = info;
     window.hideAuthMessages();
-    showAuthInfo('Payment confirm hoyeche. Ekhon Sign Up korun.');
+    showAuthInfo('Payment confirm hoyeche. Ekhon Sign Up form khule geche — account khulun. Admin approve korle app khulbe.');
     applyPayGate();
   }
 
@@ -805,23 +832,25 @@
 
   window.onUserAuthenticated = async function(user) {
     activeUid = user.uid;
-    // Admin panel-er jonno registry: prottek login-e update hoy.
+    // Approval flow: admin sorasori dhukbe. Onno user-der payment + admin approval lagbe.
+    const _isAdminUser = (user.email || '').toLowerCase() === (typeof ADMIN_EMAIL !== 'undefined' ? ADMIN_EMAIL.toLowerCase() : 'jesmulhasan69@gmail.com');
     const _payNow = window.__pendingPayment || (typeof getPaidInfo === 'function' ? getPaidInfo() : null);
-    // Notun account (5 min-er moddhe toiri) ar payment nai: Gmail diye payment na kore dhukte parbe na.
-    const _createdMs = user.metadata && user.metadata.creationTime ? Date.parse(user.metadata.creationTime) : 0;
-    if (_createdMs && (Date.now() - _createdMs) < 5 * 60 * 1000 && !_payNow) {
-      try { localStorage.setItem('phm_auth_notice', 'Notun account-e age 100 TK payment korte hobe. Sign Up tab-e Pay korun.'); } catch (e) {}
-      await window.firebaseSignOutUser();
-      return;
-    }
+    let _reg = null;
     try {
-      await window.firebaseRegisterUser(user.uid, {
+      _reg = await window.firebaseRegisterUser(user.uid, {
         email: user.email || '',
         name: user.displayName || '',
         provider: (user.providerData && user.providerData[0] && user.providerData[0].providerId) || '',
         payment: _payNow || null
       });
     } catch (e) {}
+    // Registry-te approved:false thakle app khulbe na — admin approve korle tobei khulbe.
+    // Purono user-der doc-e approved field nai (undefined) — tader atkano hobe na.
+    if (!_isAdminUser && _reg && _reg.ok && _reg.data && _reg.data.approved === false) {
+      try { localStorage.setItem('phm_auth_notice', 'Payment peyechi. Admin approve korle app khulbe — kichukkhon pore abar login korun.'); } catch (e) {}
+      await window.firebaseSignOutUser();
+      return;
+    }
     const cached = loadCache(activeUid);
     appData = cached.data;
     // Sign-up-er age kora bKash payment-er record (thakle) vault-e bosano
@@ -1788,13 +1817,17 @@
     }
     const list = adminUsersCache || [];
     const paidCount = list.filter(u => u.payment && u.payment.trxId).length;
+    const pendingCount = list.filter(u => u.approved === false).length;
+    const approvedCount = list.filter(u => u.approved === true).length;
     container.innerHTML =
       '<div class="bg-white p-4 rounded-3xl border border-slate-200 shadow-sm mb-3">' +
       '<div class="flex items-center justify-between gap-2"><div><h2 class="text-base font-extrabold uppercase">Admin Panel</h2><p class="text-[11px] text-slate-500">Ke ke sign up koreche</p></div>' +
       '<button onclick="loadAdminUsers(true)" class="bg-slate-900 text-white px-3 py-2 rounded-xl text-[11px] font-bold no-print">Refresh</button></div>' +
-      '<div class="grid grid-cols-3 gap-2 mt-3 text-center">' +
+      (pendingCount ? '<div class="mt-3 bg-amber-50 border border-amber-300 p-3 rounded-2xl text-left"><p class="text-xs font-extrabold text-amber-800">⏳ ' + pendingCount + ' jon approval-er jonno wait korche</p><p class="text-[11px] text-amber-700 mt-0.5">Niche tader TrxID miliye Approve chap din — approve korlei tara app-e dhukte parbe.</p></div>' : '') +
+      '<div class="grid grid-cols-4 gap-2 mt-3 text-center">' +
       '<div class="bg-slate-50 rounded-2xl p-2"><p class="text-lg font-black">' + list.length + '</p><p class="text-[10px] text-slate-500 font-bold">Total Users</p></div>' +
-      '<div class="bg-emerald-50 rounded-2xl p-2"><p class="text-lg font-black text-emerald-700">' + paidCount + '</p><p class="text-[10px] text-slate-500 font-bold">Paid</p></div>' +
+      '<div class="bg-amber-50 rounded-2xl p-2"><p class="text-lg font-black text-amber-700">' + pendingCount + '</p><p class="text-[10px] text-slate-500 font-bold">Pending</p></div>' +
+      '<div class="bg-emerald-50 rounded-2xl p-2"><p class="text-lg font-black text-emerald-700">' + approvedCount + '</p><p class="text-[10px] text-slate-500 font-bold">Approved</p></div>' +
       '<div class="bg-amber-50 rounded-2xl p-2"><p class="text-lg font-black text-amber-700">' + formatBDT(paidCount * 100) + '</p><p class="text-[10px] text-slate-500 font-bold">Collection</p></div>' +
       '</div></div>' +
       '<div id="adminUsersList">' + adminUsersListHtml() + '</div>';
@@ -1807,14 +1840,30 @@
     return list.map(u => {
       const pay = u.payment || null;
       const d = String(u.createdAt || '').slice(0, 10);
+      const isPending = u.approved === false;
+      const statusBadge = isPending
+        ? '<span class="shrink-0 text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-1 rounded-lg">Pending Approval</span>'
+        : (u.approved === true ? '<span class="shrink-0 text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-1 rounded-lg">Approved</span>' : '');
       return '<div class="bg-white p-3.5 rounded-3xl border border-slate-200 shadow-xs mb-2">' +
         '<div class="flex justify-between items-start gap-2"><div class="min-w-0"><p class="font-bold text-sm truncate">' + esc(u.name || (u.email || '').split('@')[0] || 'User') + '</p>' +
         '<p class="text-[11px] text-slate-500 truncate">' + esc(u.email || '') + '</p>' +
         '<p class="text-[10px] text-slate-400 mt-0.5">Sign up: ' + esc(d || '-') + (u.provider ? ' • ' + esc(u.provider) : '') + '</p></div>' +
-        (pay && pay.trxId ? '<span class="shrink-0 text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-1 rounded-lg">Paid ৳100</span>' : '<span class="shrink-0 text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-1 rounded-lg">Payment nai</span>') + '</div>' +
+        '<div class="flex flex-col items-end gap-1 shrink-0">' + statusBadge +
+        (pay && pay.trxId ? '<span class="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-1 rounded-lg">Paid ৳100</span>' : '<span class="text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-1 rounded-lg">Payment nai</span>') + '</div></div>' +
         (pay && pay.trxId ? '<p class="text-[11px] text-slate-600 mt-1.5">TrxID: <b>' + esc(pay.trxId) + '</b>' + (pay.payerNumber ? ' • bKash: ' + esc(pay.payerNumber) : '') + '</p>' : '') +
+        (isPending ? '<div class="flex gap-2 mt-2.5 no-print"><button onclick="approveUser(\'' + esc(u.uid || '') + '\', true)" class="flex-1 bg-emerald-600 text-white py-2 rounded-xl text-xs font-bold">Approve korun</button><button onclick="approveUser(\'' + esc(u.uid || '') + '\', false)" class="flex-1 bg-rose-100 text-rose-700 py-2 rounded-xl text-xs font-bold">Reject</button></div>' : '') +
         '</div>';
     }).join('');
+  }
+  async function approveUser(uid, approve) {
+    if (!uid || !isAdminUser()) { showToast('Admin sudhu approve korte parbe.'); return; }
+    if (approve && !confirm('Ei user-ke approve korben? Approve korle se app-e dhukte parbe.')) return;
+    if (!approve && !confirm('Ei user-ke reject korben?')) return;
+    try {
+      await window.firebaseApproveUser(uid, approve);
+      showToast(approve ? 'Approve hoyeche. User ekhon login korte parbe.' : 'Reject kora hoyeche.');
+      await loadAdminUsers(false);
+    } catch (e) { showToast('Approve hoyni. Firestore rules publish korechen to?'); }
   }
   async function loadAdminUsers(showMsg) {
     if (!isAdminUser()) { showToast('Admin sudhu dekhte parbe.'); return; }
@@ -1828,6 +1877,8 @@
       showToast('User list ante parini. Firestore rules publish korechen to?');
     }
     adminUsersLoading = false;
+    const _pending = (adminUsersCache || []).filter(u => u.approved === false).length;
+    if (_pending) showToast(_pending + ' jon payment kore approval-er jonno wait korche!');
     if (currentTab === 'admin') renderCurrentView();
     else if (showMsg) showToast('Admin list update hoyeche!');
   }
