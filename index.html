@@ -6,9 +6,11 @@
 <meta name="theme-color" content="#e2136e" />
 <title>PERSONAL HISAB MANAGER</title>
 <script src="https://cdn.tailwindcss.com"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<link rel="preconnect" href="https://www.gstatic.com" crossorigin />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
 <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800;900&family=Hind+Siliguri:wght@400;500;600;700&display=swap" rel="stylesheet" />
 <style>
@@ -50,7 +52,7 @@
           <i class="fa-solid fa-spinner fa-spin"></i> Session check hocche...
         </div>
 
-        <div id="authFormContainer" class="hidden space-y-3">
+        <div id="authFormContainer" class="space-y-3">
           <button type="button" id="googleAuthBtn" onclick="triggerGoogleSignIn()" class="w-full bg-white hover:bg-slate-50 active:scale-[0.99] text-slate-800 font-bold py-3 px-4 rounded-xl text-sm border border-slate-300 transition flex items-center justify-center gap-2.5">
             <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" class="w-5 h-5" alt="Google" />
             <span>Continue with Gmail</span>
@@ -198,12 +200,19 @@
     createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail,
     updateProfile, onAuthStateChanged, signOut
   } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-  import {
-    getFirestore, doc, getDoc, setDoc, collection, getDocs, onSnapshot, runTransaction, serverTimestamp
-  } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-  import {
-    getStorage, ref as storageRef, uploadBytesResumable, getDownloadURL, deleteObject
-  } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js";
+  // Firestore + Storage shuru-te load kora hoy na — login-er por dorkar hole tokhon load hobe.
+  // Tai login form sathe sathe dekhabe, boro SDK download-er jonno wait korte hobe na.
+  let db = null, storage = null, firestoreLib = null, storageLib = null;
+  async function ensureFirestore() {
+    if (db) return;
+    firestoreLib = await import("https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js");
+    db = firestoreLib.getFirestore(app);
+  }
+  async function ensureStorage() {
+    if (storage) return;
+    storageLib = await import("https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js");
+    storage = storageLib.getStorage(app);
+  }
 
   // Firebase web config (project: personal-hisab-manager). Web apiKey public thaka normal;
   // asol security Firestore + Storage Rules diye hoy (Settings-e rules dewa ache).
@@ -219,8 +228,7 @@
 
   const app = initializeApp(FIREBASE_CONFIG);
   const auth = getAuth(app);
-  const db = getFirestore(app);
-  const storage = getStorage(app);
+  window.__firebaseReady = true;
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
 
@@ -266,20 +274,21 @@
   window.firebaseResetPassword = async function(email) { await sendPasswordResetEmail(auth, email); };
   window.firebaseSignOutUser = async function() { await signOut(auth); };
 
-  function vaultRef(uid) { return doc(db, "personal_hisab_vault", uid); }
+  function vaultRef(uid) { return firestoreLib.doc(db, "personal_hisab_vault", uid); }
 
   // Admin panel-er jonno user registry: prottek login-e update hoy.
   // Notun user hole doc toiri hobe, purono user hole sudhu lastLoginAt bodlabe.
   window.firebaseRegisterUser = async function(uid, profile) {
     try {
-      const ref = doc(db, "hisab_users", uid);
-      const snap = await getDoc(ref);
+      await ensureFirestore();
+      const ref = firestoreLib.doc(db, "hisab_users", uid);
+      const snap = await firestoreLib.getDoc(ref);
       const now = new Date().toISOString();
       if (snap.exists()) {
         const prev = snap.data() || {};
-        await setDoc(ref, { lastLoginAt: now, payment: (profile && profile.payment) || prev.payment || null }, { merge: true });
+        await firestoreLib.setDoc(ref, { lastLoginAt: now, payment: (profile && profile.payment) || prev.payment || null }, { merge: true });
       } else {
-        await setDoc(ref, {
+        await firestoreLib.setDoc(ref, {
           uid: uid,
           email: (profile && profile.email) || '',
           name: (profile && profile.name) || '',
@@ -294,7 +303,8 @@
   };
   // Admin sudhu ei list dekhte parbe (Firestore rules-e admin email diye atkano).
   window.firebaseListUsers = async function() {
-    const snap = await getDocs(collection(db, "hisab_users"));
+    await ensureFirestore();
+    const snap = await firestoreLib.getDocs(firestoreLib.collection(db, "hisab_users"));
     const out = [];
     snap.forEach(d => out.push(d.data() || {}));
     out.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
@@ -302,9 +312,10 @@
   };
 
   // Realtime listener: onno device-e change hole ei device-e auto update hobe.
-  window.firebaseListenVault = function(uid, onRemote, onError) {
+  window.firebaseListenVault = async function(uid, onRemote, onError) {
+    await ensureFirestore();
     if (unsubVault) { unsubVault(); unsubVault = null; }
-    unsubVault = onSnapshot(vaultRef(uid), (snap) => {
+    unsubVault = firestoreLib.onSnapshot(vaultRef(uid), (snap) => {
       if (!snap.exists()) { onRemote(null); return; }
       const d = snap.data() || {};
       let parsed = null;
@@ -317,8 +328,9 @@
   // Transaction push: age remote pore merge kore lekhe, tai ek device onno device-er data muche felbe na.
   window.firebasePushMerged = async function(uid, localData, clientId, mergeFn) {
     if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return { ok: false, reason: 'Unauthenticated' };
+    await ensureFirestore();
     const ref = vaultRef(uid);
-    const result = await runTransaction(db, async (tx) => {
+    const result = await firestoreLib.runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       let remoteData = null, remoteVersion = 0;
       if (snap.exists()) {
@@ -335,7 +347,7 @@
         version: newVersion,
         clientId: clientId,
         updatedAt: new Date().toISOString(),
-        serverUpdatedAt: serverTimestamp(),
+        serverUpdatedAt: firestoreLib.serverTimestamp(),
         dataJson: JSON.stringify(merged)
       });
       return { version: newVersion, merged: merged };
@@ -344,7 +356,8 @@
   };
 
   window.firebaseGetVaultOnce = async function(uid) {
-    const snap = await getDoc(vaultRef(uid));
+    await ensureFirestore();
+    const snap = await firestoreLib.getDoc(vaultRef(uid));
     if (!snap.exists()) return null;
     const d = snap.data() || {};
     let parsed = null;
@@ -353,23 +366,24 @@
   };
 
   // ---- Firebase Storage (documents) ----
-  window.firebaseUploadFile = function(uid, path, blob, onProgress) {
+  window.firebaseUploadFile = async function(uid, path, blob, onProgress) {
+    await ensureStorage();
+    if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) throw new Error('Unauthenticated');
     return new Promise((resolve, reject) => {
-      if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) { reject(new Error('Unauthenticated')); return; }
-      const r = storageRef(storage, path);
-      const task = uploadBytesResumable(r, blob, { contentType: blob.type || 'application/octet-stream' });
+      const r = storageLib.ref(storage, path);
+      const task = storageLib.uploadBytesResumable(r, blob, { contentType: blob.type || 'application/octet-stream' });
       task.on('state_changed',
         (snap) => { if (onProgress && snap.totalBytes) onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100)); },
         (err) => reject(err),
         async () => {
-          try { const url = await getDownloadURL(task.snapshot.ref); resolve({ downloadURL: url, storagePath: path }); }
+          try { const url = await storageLib.getDownloadURL(task.snapshot.ref); resolve({ downloadURL: url, storagePath: path }); }
           catch (e) { reject(e); }
         });
     });
   };
   window.firebaseDeleteFile = async function(path) {
     if (!path) return;
-    try { await deleteObject(storageRef(storage, path)); } catch (e) { /* already gone */ }
+    try { await ensureStorage(); await storageLib.deleteObject(storageLib.ref(storage, path)); } catch (e) { /* already gone */ }
   };
   window.friendlyStorageError = function(err) {
     const code = (err && err.code) || '';
@@ -438,6 +452,11 @@
   }
 
   // ==================== AUTH UI ====================
+  // Firebase SDK load na howa porjonto Gmail button chaple ei notice dekhabe;
+  // module load hole asol sign-in function eta overwrite kore dibe.
+  if (typeof window.triggerGoogleSignIn !== 'function') {
+    window.triggerGoogleSignIn = function() { showAuthInfo('App load hocche, 2 second pore abar try korun.'); };
+  }
   let currentAuthMode = 'signin';
 
   // ==================== SIGN-UP PAYMENT (100 TK bKash) ====================
@@ -511,6 +530,7 @@
   async function handleEmailPasswordAuth(e) {
     e.preventDefault();
     window.hideAuthMessages();
+    if (!window.__firebaseReady) { showAuthInfo('App load hocche, 2 second pore abar try korun.'); return; }
     const name = (document.getElementById('authNameInput').value || '').trim();
     const email = (document.getElementById('authEmailInput').value || '').trim();
     const password = document.getElementById('authPasswordInput').value || '';
@@ -522,6 +542,7 @@
   async function handleForgotPassword() {
     const email = (document.getElementById('authEmailInput').value || '').trim();
     if (!email) { window.showAuthError('Age Gmail address likhun, tarpor password reset-e click korun.'); return; }
+    if (!window.__firebaseReady) { showAuthInfo('App load hocche, 2 second pore abar try korun.'); return; }
     try { await window.firebaseResetPassword(email); showAuthInfo('Password reset link Gmail-e pathano hoyeche. Inbox/Spam check korun.'); }
     catch (err) { window.showAuthError(window.friendlyAuthError(err)); }
   }
