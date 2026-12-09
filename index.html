@@ -809,8 +809,10 @@
     } catch (err) {
       localDirty = true;
       const code = (err && err.code) || '';
+      const msg = (err && err.message) || '';
+      window._lastSyncError = (code ? code + ' — ' : '') + msg;
       if (code === 'permission-denied') { updateSyncStatus('Rules problem', 'err'); showToast('Firestore rules problem. Settings-e rules dekhe publish korun.'); }
-      else updateSyncStatus('Offline', 'err');
+      else updateSyncStatus(code ? ('Error: ' + code) : 'Offline', 'err');
     } finally { pushInFlight = false; }
   }
   function collectLegacyFiles(d) {
@@ -826,7 +828,7 @@
     updateSyncStatus('Syncing...', 'sync');
     await pushToCloud();
     if (!localDirty) showToast('Sync hoyeche! Sob device-e eki data.');
-    else showToast('Sync hoyni. Internet / Firebase rules check korun.');
+    else showToast('Sync hoyni: ' + (window._lastSyncError || 'Internet / Firebase rules check korun.'));
   }
   window.addEventListener('online', () => { if (activeUid && localDirty) pushToCloud(); });
 
@@ -889,7 +891,9 @@
       }
     } catch (err) {
       const code = (err && err.code) || '';
-      updateSyncStatus(code === 'permission-denied' ? 'Rules problem' : 'Offline', 'err');
+      const msg = (err && err.message) || '';
+      window._lastSyncError = (code ? code + ' — ' : '') + msg;
+      updateSyncStatus(code === 'permission-denied' ? 'Rules problem' : (code ? ('Error: ' + code) : 'Offline'), 'err');
       if (code === 'permission-denied') showToast('Firestore rules problem. Settings-e rules dekhe publish korun.');
     }
 
