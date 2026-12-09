@@ -200,13 +200,20 @@
     createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail,
     updateProfile, onAuthStateChanged, signOut
   } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-  // Firestore + Storage shuru-te load kora hoy na — login-er por dorkar hole tokhon load hobe.
+  // Realtime Database + Storage shuru-te load kora hoy na — login-er por dorkar hole tokhon load hobe.
   // Tai login form sathe sathe dekhabe, boro SDK download-er jonno wait korte hobe na.
-  let db = null, storage = null, firestoreLib = null, storageLib = null;
-  async function ensureFirestore() {
+  // Sync ekhon Firestore diye na, Realtime Database diye hobe (Firestore database banate billing lagchilo, RTDB free).
+  const RTDB_URL = "https://personal-hisab-manager-default-rtdb.firebaseio.com";
+  let db = null, storage = null, rtdbLib = null, storageLib = null;
+  async function ensureFirestore() { await ensureDatabase(); }
+  async function ensureDatabase() {
     if (db) return;
-    firestoreLib = await import("https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js");
-    db = firestoreLib.getFirestore(app);
+    rtdbLib = await import("https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js");
+    db = rtdbLib.getDatabase(app, RTDB_URL);
+  }
+  function normDbErr(e) {
+    if (e && e.code === 'PERMISSION_DENIED') e.code = 'permission-denied';
+    return e;
   }
   async function ensureStorage() {
     if (storage) return;
@@ -215,10 +222,11 @@
   }
 
   // Firebase web config (project: personal-hisab-manager). Web apiKey public thaka normal;
-  // asol security Firestore + Storage Rules diye hoy (Settings-e rules dewa ache).
+  // asol security Realtime Database Rules diye hoy (rtdb-rules.txt-e rules dewa ache).
   const FIREBASE_CONFIG = {
     apiKey: "AIzaSyDUWqkLR6cvBSEO_Hctf67ABXYLYwP74SQ",
     authDomain: "personal-hisab-manager.firebaseapp.com",
+    databaseURL: "https://personal-hisab-manager-default-rtdb.firebaseio.com",
     projectId: "personal-hisab-manager",
     storageBucket: "personal-hisab-manager.firebasestorage.app",
     messagingSenderId: "142219953368",
@@ -253,6 +261,13 @@
 
   window.triggerGoogleSignIn = async function() {
     window.hideAuthMessages();
+    // Phone-e popup onek slow / block hoy, tai phone-e sorasori redirect-e Gmail khulbe — etai fast.
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '') || (navigator.maxTouchPoints > 0 && window.innerWidth < 768);
+    if (isMobile) {
+      try { await signInWithRedirect(auth, provider); }
+      catch (e2) { window.showAuthError(friendlyAuthError(e2)); }
+      return;
+    }
     try { await signInWithPopup(auth, provider); }
     catch (err) {
       if (['auth/popup-blocked','auth/popup-closed-by-user','auth/cancelled-popup-request'].includes(err.code)) {
@@ -274,22 +289,25 @@
   window.firebaseResetPassword = async function(email) { await sendPasswordResetEmail(auth, email); };
   window.firebaseSignOutUser = async function() { await signOut(auth); };
 
-  function vaultRef(uid) { return firestoreLib.doc(db, "personal_hisab_vault", uid); }
+  function vaultRef(uid) { return rtdbLib.ref(db, "vaults/" + uid); }
+  function usersRef(uid) { return rtdbLib.ref(db, "users/" + uid); }
+  async function rtdbGet(path) {
+    const snap = await rtdbLib.get(rtdbLib.ref(db, path));
+    return snap.exists() ? snap.val() : null;
+  }
 
   // Admin panel-er jonno user registry: prottek login-e update hoy.
   // Notun user hole doc toiri hobe, purono user hole sudhu lastLoginAt bodlabe.
   window.firebaseRegisterUser = async function(uid, profile) {
     try {
-      await ensureFirestore();
-      const ref = firestoreLib.doc(db, "hisab_users", uid);
-      const snap = await firestoreLib.getDoc(ref);
+      await ensureDatabase();
+      const prev = await rtdbGet("users/" + uid);
       const now = new Date().toISOString();
-      if (snap.exists()) {
-        const prev = snap.data() || {};
-        await firestoreLib.setDoc(ref, { lastLoginAt: now, payment: (profile && profile.payment) || prev.payment || null }, { merge: true });
+      if (prev) {
+        await rtdbLib.update(usersRef(uid), { lastLoginAt: now, payment: (profile && profile.payment) || prev.payment || null });
         return { ok: true, data: Object.assign({}, prev, { payment: (profile && profile.payment) || prev.payment || null }) };
       } else {
-        const isAdminProfile = ((profile && profile.email) || '').toLowerCase() === ADMIN_EMAIL.toLowerCase();
+        const isAdminProfile = ((profile && profile.email) || '').toLowerCase() === (typeof ADMIN_EMAIL !== 'undefined' ? ADMIN_EMAIL.toLowerCase() : 'jesmulhasan69@gmail.com');
         const docData = {
           uid: uid,
           email: (profile && profile.email) || '',
@@ -303,88 +321,81 @@
           status: isAdminProfile ? 'approved' : 'pending',
           paymentSubmittedAt: (profile && profile.payment) ? now : null
         };
-        await firestoreLib.setDoc(ref, docData, { merge: true });
+        await rtdbLib.set(usersRef(uid), docData);
         return { ok: true, data: docData };
       }
-      return { ok: true };
-    } catch (e) { return { ok: false, error: e }; }
+    } catch (e) { return { ok: false, error: normDbErr(e) }; }
   };
-  // Admin sudhu ei list dekhte parbe (Firestore rules-e admin email diye atkano).
+  // Admin sudhu ei list dekhte parbe (Realtime Database rules-e admin email diye atkano).
   window.firebaseListUsers = async function() {
-    await ensureFirestore();
-    const snap = await firestoreLib.getDocs(firestoreLib.collection(db, "hisab_users"));
-    const out = [];
-    snap.forEach(d => out.push(d.data() || {}));
+    await ensureDatabase();
+    const val = await rtdbGet("users");
+    const out = val ? Object.values(val) : [];
     out.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
     return out;
   };
   // Ekjon user-er registry doc pora (approval check-er jonno).
   window.firebaseGetUserDoc = async function(uid) {
-    await ensureFirestore();
-    const snap = await firestoreLib.getDoc(firestoreLib.doc(db, "hisab_users", uid));
-    return snap.exists() ? (snap.data() || {}) : null;
+    await ensureDatabase();
+    return await rtdbGet("users/" + uid);
   };
-  // Admin approve / reject: sudhu admin Gmail diye cholbe (Firestore rules-eo atkano).
+  // Admin approve / reject: sudhu admin Gmail diye cholbe (Realtime Database rules-eo atkano).
   window.firebaseApproveUser = async function(uid, approve) {
-    await ensureFirestore();
-    const ref = firestoreLib.doc(db, "hisab_users", uid);
-    await firestoreLib.setDoc(ref, {
+    await ensureDatabase();
+    await rtdbLib.update(usersRef(uid), {
       approved: !!approve,
       status: approve ? 'approved' : 'rejected',
       approvedAt: new Date().toISOString()
-    }, { merge: true });
+    });
     return { ok: true };
   };
 
   // Realtime listener: onno device-e change hole ei device-e auto update hobe.
   window.firebaseListenVault = async function(uid, onRemote, onError) {
-    await ensureFirestore();
+    await ensureDatabase();
     if (unsubVault) { unsubVault(); unsubVault = null; }
-    unsubVault = firestoreLib.onSnapshot(vaultRef(uid), (snap) => {
+    unsubVault = rtdbLib.onValue(vaultRef(uid), (snap) => {
       if (!snap.exists()) { onRemote(null); return; }
-      const d = snap.data() || {};
+      const d = snap.val() || {};
       let parsed = null;
       try { parsed = d.dataJson ? JSON.parse(d.dataJson) : null; } catch (e) { parsed = null; }
       onRemote({ data: parsed, version: Number(d.version) || 0, clientId: d.clientId || '', updatedAt: d.updatedAt || '' });
-    }, (err) => onError(err));
+    }, (err) => onError(normDbErr(err)));
   };
   window.firebaseStopListen = function() { if (unsubVault) { unsubVault(); unsubVault = null; } };
 
   // Transaction push: age remote pore merge kore lekhe, tai ek device onno device-er data muche felbe na.
   window.firebasePushMerged = async function(uid, localData, clientId, mergeFn) {
     if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return { ok: false, reason: 'Unauthenticated' };
-    await ensureFirestore();
+    await ensureDatabase();
     const ref = vaultRef(uid);
-    const result = await firestoreLib.runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
+    let newVersion = 0, mergedData = null;
+    const result = await rtdbLib.runTransaction(ref, (current) => {
       let remoteData = null, remoteVersion = 0;
-      if (snap.exists()) {
-        const d = snap.data() || {};
-        remoteVersion = Number(d.version) || 0;
-        try { remoteData = d.dataJson ? JSON.parse(d.dataJson) : null; } catch (e) { remoteData = null; }
+      if (current) {
+        remoteVersion = Number(current.version) || 0;
+        try { remoteData = current.dataJson ? JSON.parse(current.dataJson) : null; } catch (e) { remoteData = null; }
       }
-      const merged = mergeFn(remoteData, localData);
-      const newVersion = remoteVersion + 1;
-      tx.set(ref, {
+      mergedData = mergeFn(remoteData, localData);
+      newVersion = remoteVersion + 1;
+      return {
         uid: uid,
         email: auth.currentUser.email || '',
         displayName: auth.currentUser.displayName || '',
         version: newVersion,
         clientId: clientId,
         updatedAt: new Date().toISOString(),
-        serverUpdatedAt: firestoreLib.serverTimestamp(),
-        dataJson: JSON.stringify(merged)
-      });
-      return { version: newVersion, merged: merged };
+        dataJson: JSON.stringify(mergedData)
+      };
     });
-    return { ok: true, version: result.version, merged: result.merged };
+    if (!result.committed) return { ok: false, reason: 'Transaction not committed' };
+    return { ok: true, version: newVersion, merged: mergedData };
   };
 
   window.firebaseGetVaultOnce = async function(uid) {
-    await ensureFirestore();
-    const snap = await firestoreLib.getDoc(vaultRef(uid));
-    if (!snap.exists()) return null;
-    const d = snap.data() || {};
+    await ensureDatabase();
+    const d = await rtdbGet("vaults/" + uid);
+    if (!d) return null;
     let parsed = null;
     try { parsed = d.dataJson ? JSON.parse(d.dataJson) : null; } catch (e) {}
     return { data: parsed, version: Number(d.version) || 0, clientId: d.clientId || '' };
@@ -526,7 +537,7 @@
 
   // ==================== ADMIN ====================
   // Admin Gmail ekhane bosan (je Gmail diye apni login korben).
-  // Firestore rules-eo (firestore-rules.txt) eki email bosate hobe.
+  // Realtime Database rules-eo (rtdb-rules.txt) eki email bosate hobe.
   const ADMIN_EMAIL = 'jesmulhasan69@gmail.com';
   function isAdminUser() {
     const em = (window.currentFirebaseUser && window.currentFirebaseUser.email) || '';
@@ -811,7 +822,7 @@
       const code = (err && err.code) || '';
       const msg = (err && err.message) || '';
       window._lastSyncError = (code ? code + ' — ' : '') + msg;
-      if (code === 'permission-denied') { updateSyncStatus('Rules problem', 'err'); showToast('Firestore rules problem. Settings-e rules dekhe publish korun.'); }
+      if (code === 'permission-denied') { updateSyncStatus('Rules problem', 'err'); showToast('Database rules problem. Settings-e rules dekhe publish korun.'); }
       else updateSyncStatus(code ? ('Error: ' + code) : 'Offline', 'err');
     } finally { pushInFlight = false; }
   }
@@ -834,7 +845,27 @@
 
   window.onUserAuthenticated = async function(user) {
     activeUid = user.uid;
-    // Approval flow: admin sorasori dhukbe. Onno user-der payment + admin approval lagbe.
+    // Gmail diye dhukar por app sathe sathe khulbe: age phone-er save kora data diye Home dekhabe,
+    // Firestore-er kaj (register / approval check / cloud sync) background-e cholbe, app atke thakbe na.
+    const cached = loadCache(activeUid);
+    appData = cached.data;
+    // Sign-up-er age kora bKash payment-er record (thakle) vault-e bosano
+    const _payNowEarly = window.__pendingPayment || (typeof getPaidInfo === 'function' ? getPaidInfo() : null);
+    if (_payNowEarly && !appData.payment) { appData.payment = _payNowEarly; }
+    lastAppliedVersion = cached.version;
+    localDirty = false;
+    if (appData.othersAccounts.length) selectedOthersAccountId = appData.othersAccounts[0].id;
+    recalculateBankBalances();
+
+    document.getElementById('loginScreen').classList.add('hidden');
+    document.getElementById('userNameDisplay').innerText = user.displayName || (user.email ? user.email.split('@')[0] : 'User');
+    document.getElementById('userEmailDisplay').innerText = user.email || '';
+    document.getElementById('userAvatarImg').src = user.photoURL || ('https://ui-avatars.com/api/?name=' + encodeURIComponent(user.displayName || user.email || 'U') + '&background=ffffff&color=e2136e');
+    renderCurrentView();
+    updateSyncStatus('Syncing...', 'sync');
+
+    // Background-e Firestore: approval check age, tarpor cloud sync.
+    (async () => {
     const _isAdminUser = (user.email || '').toLowerCase() === (typeof ADMIN_EMAIL !== 'undefined' ? ADMIN_EMAIL.toLowerCase() : 'jesmulhasan69@gmail.com');
     const _payNow = window.__pendingPayment || (typeof getPaidInfo === 'function' ? getPaidInfo() : null);
     let _reg = null;
@@ -853,22 +884,8 @@
       await window.firebaseSignOutUser();
       return;
     }
-    const cached = loadCache(activeUid);
-    appData = cached.data;
-    // Sign-up-er age kora bKash payment-er record (thakle) vault-e bosano
     const pendingPay = window.__pendingPayment || (typeof getPaidInfo === 'function' ? getPaidInfo() : null);
     if (pendingPay && !appData.payment) { appData.payment = pendingPay; }
-    lastAppliedVersion = cached.version;
-    localDirty = false;
-    if (appData.othersAccounts.length) selectedOthersAccountId = appData.othersAccounts[0].id;
-    recalculateBankBalances();
-
-    document.getElementById('loginScreen').classList.add('hidden');
-    document.getElementById('userNameDisplay').innerText = user.displayName || (user.email ? user.email.split('@')[0] : 'User');
-    document.getElementById('userEmailDisplay').innerText = user.email || '';
-    document.getElementById('userAvatarImg').src = user.photoURL || ('https://ui-avatars.com/api/?name=' + encodeURIComponent(user.displayName || user.email || 'U') + '&background=ffffff&color=e2136e');
-    renderCurrentView();
-    updateSyncStatus('Syncing...', 'sync');
 
     // Prothome cloud theke neya: notun device-e cloud data-i asol, faka local diye cloud muchbe na.
     try {
@@ -894,7 +911,8 @@
       const msg = (err && err.message) || '';
       window._lastSyncError = (code ? code + ' — ' : '') + msg;
       updateSyncStatus(code === 'permission-denied' ? 'Rules problem' : (code ? ('Error: ' + code) : 'Offline'), 'err');
-      if (code === 'permission-denied') showToast('Firestore rules problem. Settings-e rules dekhe publish korun.');
+      if (code === 'permission-denied') showToast('Database rules problem. Settings-e rules dekhe publish korun.');
+      if (code === 'not-found') showToast('Database toiri hoyni. Firebase Console > Realtime Database check korun.');
     }
 
     // Realtime: onno device change korle sathe sathe asbe
@@ -913,8 +931,11 @@
       else updateSyncStatus('Synced', 'ok');
       renderCurrentView();
     }, (err) => {
-      updateSyncStatus(((err && err.code) === 'permission-denied') ? 'Rules problem' : 'Offline', 'err');
+      const _c = (err && err.code) || '';
+      window._lastSyncError = _c ? _c + ' — ' + (err.message || '') : '';
+      updateSyncStatus(_c === 'permission-denied' ? 'Rules problem' : (_c ? ('Error: ' + _c) : 'Offline'), 'err');
     });
+    })();
   };
 
   window.onUserSignedOut = function() {
@@ -1805,7 +1826,7 @@
   }
 
   // ==================== SETTINGS ====================
-  const FIRESTORE_RULES = "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /personal_hisab_vault/{uid} {\n      allow read, write: if request.auth != null && request.auth.uid == uid;\n    }\n  }\n}";
+  const FIRESTORE_RULES = "{\n  \"rules\": {\n    \"vaults\": {\n      \"$uid\": {\n        \".read\": \"auth != null && auth.uid == $uid\",\n        \".write\": \"auth != null && auth.uid == $uid\"\n      }\n    },\n    \"users\": {\n      \".read\": \"auth != null && auth.token.email == 'jesmulhasan69@gmail.com'\",\n      \"$uid\": {\n        \".read\": \"auth != null && (auth.uid == $uid || auth.token.email == 'jesmulhasan69@gmail.com')\",\n        \".write\": \"auth != null && (auth.uid == $uid || auth.token.email == 'jesmulhasan69@gmail.com')\"\n      }\n    }\n  }\n}";
   const STORAGE_RULES = "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /users/{uid}/{allPaths=**} {\n      allow read, write: if request.auth != null && request.auth.uid == uid;\n    }\n  }\n}";
   function copyText(text, label) {
     if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => showToast(label + ' copy hoyeche!'));
@@ -1867,7 +1888,7 @@
       await window.firebaseApproveUser(uid, approve);
       showToast(approve ? 'Approve hoyeche. User ekhon login korte parbe.' : 'Reject kora hoyeche.');
       await loadAdminUsers(false);
-    } catch (e) { showToast('Approve hoyni. Firestore rules publish korechen to?'); }
+    } catch (e) { showToast('Approve hoyni. Database rules publish korechen to?'); }
   }
   async function loadAdminUsers(showMsg) {
     if (!isAdminUser()) { showToast('Admin sudhu dekhte parbe.'); return; }
@@ -1878,7 +1899,7 @@
       adminUsersCache = await window.firebaseListUsers();
     } catch (err) {
       adminUsersCache = [];
-      showToast('User list ante parini. Firestore rules publish korechen to?');
+      showToast('User list ante parini. Database rules publish korechen to?');
     }
     adminUsersLoading = false;
     const _pending = (adminUsersCache || []).filter(u => u.approved === false).length;
@@ -1917,9 +1938,9 @@
         '<ol class="text-[11px] text-slate-600 space-y-1.5 list-decimal ml-4">' +
         '<li>Firebase Console &gt; Authentication &gt; Sign-in method: <b>Google</b> + <b>Email/Password</b> enable.</li>' +
         '<li>Authentication &gt; Settings &gt; Authorized domains: apnar site-er domain add.</li>' +
-        '<li>Firestore Database &gt; Rules: niche rules paste kore <b>Publish</b>.</li>' +
+        '<li>Realtime Database &gt; Rules: niche rules paste kore <b>Publish</b>.</li>' +
         '<li>Storage &gt; Rules: niche rules paste kore <b>Publish</b>.</li></ol>' +
-        '<div class="flex gap-2 mt-3"><button onclick="copyText(FIRESTORE_RULES,\'Firestore rules\')" class="flex-1 bg-slate-900 text-white py-2 rounded-xl text-[11px] font-bold">Firestore Rules Copy</button><button onclick="copyText(STORAGE_RULES,\'Storage rules\')" class="flex-1 bg-slate-900 text-white py-2 rounded-xl text-[11px] font-bold">Storage Rules Copy</button></div>' +
+        '<div class="flex gap-2 mt-3"><button onclick="copyText(FIRESTORE_RULES,\'Database rules\')" class="flex-1 bg-slate-900 text-white py-2 rounded-xl text-[11px] font-bold">Database Rules Copy</button><button onclick="copyText(STORAGE_RULES,\'Storage rules\')" class="flex-1 bg-slate-900 text-white py-2 rounded-xl text-[11px] font-bold">Storage Rules Copy</button></div>' +
         '<p class="text-[10px] text-slate-400 mt-2">Rules publish na korle sync/upload permission error dekhabe.</p></div>' +
 
       '<button onclick="logoutUser()" class="w-full bg-rose-600 text-white font-bold py-3 rounded-2xl text-sm no-print"><i class="fa-solid fa-right-from-bracket"></i> Sign Out</button>' +
